@@ -17,7 +17,7 @@ export default {
     // One object per person per household, so their messages are handled one at a time.
     const session = env.CHAT_SESSION.get(env.CHAT_SESSION.idFromName(`${turn.householdId}:${turn.userId}`));
     try {
-      return Response.json({ reply: await session.chat(turn) });
+      return Response.json(await session.chat(turn));
     } catch (err) {
       console.error("turn failed:", err instanceof Error ? err.message : err);
       return Response.json({ error: "agent_failed" }, { status: 502 });

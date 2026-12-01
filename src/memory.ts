@@ -32,13 +32,14 @@ const insert = (db: D1Database, who: Who, part: Part, now: number, role: Row["ro
     .prepare("INSERT INTO agent_short_term_memory (created_at, household_id, user_id, session_id, part_id, role, content, tool_calls, tool_call_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .bind(now, who.householdId, who.userId, part.sessionId, part.partId, role, content, toolCalls ? JSON.stringify(toolCalls) : null, toolCallId);
 
-/** A whole turn in one batch, so a tool call is never stored without its result. */
-export async function saveTurn(db: D1Database, who: Who, part: Part, now: number, messages: Message[]): Promise<void> {
-  await db.batch(
-    messages.map((m) =>
+/** A whole turn in one batch, so a tool call is never stored without its result. `also` runs after the messages. */
+export async function saveTurn(db: D1Database, who: Who, part: Part, now: number, messages: Message[], also: D1PreparedStatement[] = []): Promise<void> {
+  await db.batch([
+    ...messages.map((m) =>
       insert(db, who, part, now, m.role as Row["role"], m.content as string, m.role === "assistant" ? (m.tool_calls ?? null) : null, m.role === "tool" ? m.tool_call_id : null),
     ),
-  );
+    ...also,
+  ]);
 }
 
 /** The part to continue: the latest one, a summary of it when it grew long, or a fresh one after a quiet spell. */

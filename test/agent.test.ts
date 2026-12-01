@@ -49,7 +49,7 @@ const count = async (t: Turn) =>
 describe("runTurn", () => {
   it("replies and keeps the conversation for the next turn", async () => {
     const t = await turnFor("hello");
-    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, noApi, t, NOW)).toBe("Hi");
+    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, noApi, t, NOW)).toEqual({ reply: "Hi", proposals: [] });
     const second = fakeLlm();
     await runTurn(db, second.llm, noApi, { ...t, message: "again" }, NOW + 60);
     expect(second.seen[0]!.slice(1).map((m) => m.content)).toEqual(["hello", "Hi", "again"]);
@@ -154,30 +154,48 @@ describe("runTurn", () => {
     expect(answer.bills[0]).toEqual({ id: "b0", settled: false });
   });
 
-  it("records a transaction through the API", async () => {
-    const t = await turnFor("yes");
-    const { api, calls } = fakeApi();
-    const args = { type: "expense", date: "2027-01-15", name: "Coffee", amount: 25000, category_id: "k", account_id: "a" };
-    const model = fakeLlm({ content: "", toolCalls: [call("create_transaction", args)] }, { content: "Saved" });
-    expect(await runTurn(db, model.llm, api, t, NOW)).toBe("Saved");
-    expect(calls).toEqual([["categories", undefined], ["transaction-create", args]]);
+  const household: Api = async (path) => ({
+    ok: true,
+    data: path === "accounts" ? { accounts: [{ id: "a", name: "Bank", type: "bank_account", icon: "bank" }] } : { categories: [{ id: "k", name: "Coffee", group: "Food", type: "expense", icon: "C", color: "#FFE3E3" }] },
+  });
+  const expense = { type: "expense", date: "2027-01-15", name: "Latte", amount: 25000, category_id: "k", account_id: "a" };
+  const proposing = (args: object) => fakeLlm({ content: "", toolCalls: [call("propose_transaction", args)] }, { content: "Check it" }).llm;
+  const statuses = async (t: Turn) => (await db.prepare("SELECT status FROM agent_proposal WHERE user_id = ? ORDER BY rowid").bind(t.userId).all()).results.map((r) => r.status);
+
+  it("proposes without saving, under its reply", async () => {
+    const t = await turnFor("latte 25k");
+    const asked: string[] = [];
+    const answer = await runTurn(db, proposing(expense), (path, body) => (asked.push(path), household(path, body)), t, NOW);
+    expect(answer.proposals).toMatchObject([{ kind: "transaction", title: "Latte", amount: 25000, account: "Bank", account_icon: "bank", category: "Coffee", icon: "C", color: "#FFE3E3", status: "pending" }]);
+    expect(asked.every((path) => path === "accounts" || path === "categories")).toBe(true);
+    const row = await db.prepare("SELECT p.status, m.content FROM agent_proposal p JOIN agent_short_term_memory m ON m.id = p.message_id WHERE p.user_id = ?").bind(t.userId).first();
+    expect(row).toEqual({ status: "pending", content: "Check it" });
   });
 
-  it("says what was saved when the model fails afterwards", async () => {
-    const t = await turnFor("yes");
-    let asked = 0;
-    const llm: Llm = async () => {
-      if (asked++) throw new Error("down");
-      return { content: "", toolCalls: [call("create_transfer", { name: "Top up", amount: 1000 })] };
-    };
-    expect(await runTurn(db, llm, fakeApi().api, t, NOW)).toContain("Saved: Top up 1000");
-    expect(await count(t)).toBe(4);
+  it("closes a card the person replied to: revised when there is a new one, else cancelled", async () => {
+    const t = await turnFor("latte 25k");
+    await runTurn(db, proposing(expense), household, t, NOW);
+    await runTurn(db, proposing({ ...expense, amount: 30000 }), household, { ...t, message: "30k" }, NOW + 10);
+    const model = fakeLlm();
+    await runTurn(db, model.llm, household, { ...t, message: "never mind" }, NOW + 20);
+    expect(await statuses(t)).toEqual(["revised", "cancelled"]);
+    expect(model.seen[0]![0]!.content).toContain("- Latte, 30000, 2027-01-15: not saved");
+  });
+
+  it("refuses a proposal with an unknown account, category or date", async () => {
+    const t = await turnFor("latte");
+    for (const wrong of [{ account_id: "x" }, { category_id: "x" }, { date: "2027-02-31" }, { amount: 0 }]) {
+      const model = fakeLlm({ content: "", toolCalls: [call("propose_transaction", { ...expense, ...wrong })] }, {});
+      expect((await runTurn(db, model.llm, household, t, NOW)).proposals).toEqual([]);
+      expect(model.seen[1]!.at(-1)!.content).toMatch(/^Error: /);
+    }
+    expect(await statuses(t)).toEqual([]);
   });
 
   it("stops a model that only calls tools", async () => {
     const t = await turnFor("loop");
     const looping: Llm = async () => ({ content: "", toolCalls: [call("nope", {})] });
-    expect(await runTurn(db, looping, noApi, t, NOW)).toContain("could not finish");
+    expect((await runTurn(db, looping, noApi, t, NOW)).reply).toContain("could not finish");
   });
 });
 

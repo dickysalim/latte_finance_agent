@@ -1,8 +1,9 @@
-// What Solms can do: its own memory, and recording money through the API worker's agent/ routes,
-// kept apart from the routes the app uses.
+// What Solms can do: its own memory, reading through the API worker's agent/ routes (kept apart from the routes
+// the app uses), and proposing money records.
 import type { Api } from "./api";
 import type { ToolCall, ToolSpec } from "./llm";
 import { forgetFact, rememberFact, updateFact, type Who } from "./memory";
+import { propose, Refused, type Kind, type Proposal } from "./proposal";
 
 const CATEGORIES = ["preference", "rule", "context"];
 
@@ -22,8 +23,8 @@ const ENTRY = {
   description: { type: "string", maxLength: 500 },
 };
 
-/** Tools that save money records. */
-const WRITES: Record<string, string> = { create_transaction: "transaction-create", create_transfer: "transfer-create", create_receipt: "receipt-create" };
+/** Tools that propose a money record. */
+const PROPOSALS: Record<string, Kind> = { propose_transaction: "transaction", propose_transfer: "transfer", propose_receipt: "receipt" };
 
 /** Tools that read the household's records. Settled history is cut short: it grows for ever. */
 const READS: Record<string, { path: string; list: string; about: string; done?: (row: any) => boolean }> = {
@@ -36,14 +37,15 @@ const READS: Record<string, { path: string; list: string; about: string; done?: 
 const DONE_SHOWN = 10;
 /** Only for drawing the app: they would cost tokens and tell the model nothing. */
 const DRAWING = ["icon", "category_icon", "target_icon", "color"];
+const forModel = (data: unknown) => JSON.stringify(data, (key, value) => (DRAWING.includes(key) ? undefined : value));
 
 export const TOOLS: ToolSpec[] = [
   spec("list_accounts", "The household's accounts with their ids and types.", {}, []),
   spec("list_categories", "The household's categories with their ids, groups and types (expense or income).", {}, []),
   ...Object.entries(READS).map(([name, read]) => spec(name, read.about, {}, [])),
   spec(
-    "create_transaction",
-    "Save one expense or income. Only after the person confirmed the summary.",
+    "propose_transaction",
+    "Show one expense or income as a card the person can Confirm.",
     {
       type: { type: "string", enum: ["expense", "income"] },
       ...ENTRY,
@@ -54,8 +56,8 @@ export const TOOLS: ToolSpec[] = [
     ["type", "date", "amount", "name", "category_id", "account_id"],
   ),
   spec(
-    "create_receipt",
-    "Save several expenses from one receipt together, paid from one account. Only after the person confirmed the summary.",
+    "propose_receipt",
+    "Show several expenses from one receipt, paid from one account, as one card the person can Confirm.",
     {
       account_id: ID_OF("list_accounts"),
       date: ENTRY.date,
@@ -73,8 +75,8 @@ export const TOOLS: ToolSpec[] = [
     ["account_id", "date", "items"],
   ),
   spec(
-    "create_transfer",
-    "Move money between two of the household's accounts. Only after the person confirmed the summary.",
+    "propose_transfer",
+    "Show a move of money between two of the household's accounts as a card the person can Confirm.",
     { ...ENTRY, from_account_id: ID_OF("list_accounts"), to_account_id: ID_OF("list_accounts") },
     ["date", "amount", "name", "from_account_id", "to_account_id"],
   ),
@@ -84,17 +86,15 @@ export const TOOLS: ToolSpec[] = [
 ];
 
 /** Always answers with text for the model, also when the call is wrong. */
-export async function executeTool(db: D1Database, api: Api, who: Who, call: ToolCall, saved: string[]): Promise<string> {
+export async function executeTool(db: D1Database, api: Api, who: Who, call: ToolCall, proposals: Proposal[]): Promise<string> {
   try {
-    const args = JSON.parse(call.function.arguments || "{}") as { id?: unknown; fact?: unknown; category?: unknown; name?: unknown; amount?: unknown; vendor_name?: unknown; items?: unknown[] };
+    const args = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
     const fact = typeof args.fact === "string" ? args.fact.trim().slice(0, 500) : "";
     const id = Number(args.id);
-    const write = WRITES[call.function.name];
-    if (write) {
-      const { ok, data } = await api(write, args);
-      if (ok) saved.push(args.items ? `receipt ${args.vendor_name ?? ""} (${args.items.length} items)` : `${args.name} ${args.amount}`);
-      // A refusal says which field is wrong, so the model can ask or correct it.
-      return `${ok ? "Saved" : "Error"}: ${JSON.stringify(data)}`;
+    const kind = Object.hasOwn(PROPOSALS, call.function.name) ? PROPOSALS[call.function.name] : undefined;
+    if (kind) {
+      proposals.push(await propose(api, kind, args));
+      return "Shown to them as a card with a Confirm button. NOT saved yet.";
     }
     const read = Object.hasOwn(READS, call.function.name) ? READS[call.function.name] : undefined;
     if (read) {
@@ -102,13 +102,13 @@ export async function executeTool(db: D1Database, api: Api, who: Who, call: Tool
       if (!ok) return `Error: ${JSON.stringify(data)}`;
       let done = 0;
       const rows = ((data as Record<string, any[]>)[read.list] ?? []).filter((row) => !read.done?.(row) || done++ < DONE_SHOWN);
-      return JSON.stringify({ ...(data as object), [read.list]: rows }, (key, value) => (DRAWING.includes(key) ? undefined : value));
+      return forModel({ ...(data as object), [read.list]: rows });
     }
     switch (call.function.name) {
       case "list_accounts":
-        return JSON.stringify((await api("accounts")).data);
+        return forModel((await api("accounts")).data);
       case "list_categories":
-        return JSON.stringify((await api("categories")).data);
+        return forModel((await api("categories")).data);
       case "remember_fact":
         if (!fact) return "Error: fact is empty";
         return `Saved as #${await rememberFact(db, who, fact, CATEGORIES.includes(args.category as string) ? (args.category as string) : "context")}`;
@@ -121,6 +121,8 @@ export async function executeTool(db: D1Database, api: Api, who: Who, call: Tool
         return "Error: unknown tool";
     }
   } catch (err) {
+    // A refusal says what is wrong, so the model can ask or correct it.
+    if (err instanceof Refused) return `Error: ${err.message}`;
     console.error("tool failed:", call.function.name, err instanceof Error ? err.message : err);
     return "Error: the tool failed";
   }
