@@ -36,7 +36,7 @@ const insert = (db: D1Database, who: Who, part: Part, now: number, role: Row["ro
 export async function saveTurn(db: D1Database, who: Who, part: Part, now: number, messages: Message[]): Promise<void> {
   await db.batch(
     messages.map((m) =>
-      insert(db, who, part, now, m.role as Row["role"], m.content, m.role === "assistant" ? (m.tool_calls ?? null) : null, m.role === "tool" ? m.tool_call_id : null),
+      insert(db, who, part, now, m.role as Row["role"], m.content as string, m.role === "assistant" ? (m.tool_calls ?? null) : null, m.role === "tool" ? m.tool_call_id : null),
     ),
   );
 }
@@ -62,11 +62,22 @@ export async function openPart(db: D1Database, llm: Llm, who: Who, now: number):
   return next;
 }
 
-export type Fact = { id: number; fact: string; category: string };
+export type Member = { id: string; name: string; username: string | null };
+
+/** Who is in the household, so Solms can tell the person talking from the others. */
+export async function listMembers(db: D1Database, who: Who): Promise<Member[]> {
+  const { results } = await db.prepare("SELECT id, name, username FROM tenant_user WHERE household_id = ? AND is_active = 1 ORDER BY name").bind(who.householdId).all<Member>();
+  return results;
+}
+
+export type Fact = { id: number; fact: string; category: string; taught_by: string };
 
 export async function listFacts(db: D1Database, who: Who): Promise<Fact[]> {
   const { results } = await db
-    .prepare("SELECT id, fact, category FROM agent_long_term_memory WHERE household_id = ? AND is_active = 1 ORDER BY category, id")
+    .prepare(
+      `SELECT m.id, m.fact, m.category, u.name AS taught_by FROM agent_long_term_memory m JOIN tenant_user u ON u.id = m.taught_by
+        WHERE m.household_id = ? AND m.is_active = 1 ORDER BY m.category, m.id`,
+    )
     .bind(who.householdId)
     .all<Fact>();
   return results;

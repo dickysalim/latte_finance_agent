@@ -1,6 +1,9 @@
 declare namespace Cloudflare {
   interface Env {
     DB: D1Database;
+    PHOTOS: R2Bucket;
+    /** The API worker's AgentApi entrypoint: the agent/ routes. */
+    API: Fetcher;
     CHAT_SESSION: DurableObjectNamespace<import("./src/session").ChatSession>;
     DEEPSEEK_MODEL: string;
     /** Wrangler secret. Never in wrangler.toml or git. */

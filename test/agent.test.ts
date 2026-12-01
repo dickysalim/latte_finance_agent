@@ -1,11 +1,22 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { runTurn, type Turn } from "../src/agent";
+import type { Api } from "../src/api";
 import worker from "../src/index";
 import type { Llm, Message, Reply } from "../src/llm";
 import { COMPACTION_THRESHOLD, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
 
 const db = env.DB;
+/** Records what Solms asks the API to do. */
+function fakeApi(ok = true) {
+  const calls: [string, unknown][] = [];
+  const api: Api = async (path, body) => {
+    calls.push([path, body]);
+    return { ok, data: ok ? { id: "t1" } : { error: { code: "not_found" } } };
+  };
+  return { api, calls };
+}
+const noApi = fakeApi().api;
 const NOW = 1_800_000_000;
 let n = 0;
 
@@ -38,36 +49,36 @@ const count = async (t: Turn) =>
 describe("runTurn", () => {
   it("replies and keeps the conversation for the next turn", async () => {
     const t = await turnFor("hello");
-    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, t, NOW)).toBe("Hi");
+    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, noApi, t, NOW)).toBe("Hi");
     const second = fakeLlm();
-    await runTurn(db, second.llm, { ...t, message: "again" }, NOW + 60);
+    await runTurn(db, second.llm, noApi, { ...t, message: "again" }, NOW + 60);
     expect(second.seen[0]!.slice(1).map((m) => m.content)).toEqual(["hello", "Hi", "again"]);
   });
 
   it("starts fresh after a quiet spell", async () => {
     const t = await turnFor("hello");
-    await runTurn(db, fakeLlm().llm, t, NOW);
+    await runTurn(db, fakeLlm().llm, noApi, t, NOW);
     const later = fakeLlm();
-    await runTurn(db, later.llm, t, NOW + SESSION_TIMEOUT_SECONDS + 1);
+    await runTurn(db, later.llm, noApi, t, NOW + SESSION_TIMEOUT_SECONDS + 1);
     expect(later.seen[0]).toHaveLength(2);
   });
 
   it("runs a memory tool and offers the fact next time", async () => {
     const t = await turnFor("I pay food with cash");
-    await runTurn(db, fakeLlm({ content: "", toolCalls: [call("remember_fact", { fact: "Food is paid with cash" })] }, { content: "Noted" }).llm, t, NOW);
+    await runTurn(db, fakeLlm({ content: "", toolCalls: [call("remember_fact", { fact: "Food is paid with cash" })] }, { content: "Noted" }).llm, noApi, t, NOW);
     expect(await listFacts(db, t)).toHaveLength(1);
     expect(await count(t)).toBe(4);
     const next = fakeLlm();
-    await runTurn(db, next.llm, t, NOW + 10);
+    await runTurn(db, next.llm, noApi, t, NOW + 10);
     expect(next.seen[0]![0]!.content).toContain("Food is paid with cash");
   });
 
   it("cannot touch another household's memory", async () => {
     const a = await turnFor("a");
     const b = await turnFor("b");
-    await runTurn(db, fakeLlm({ toolCalls: [call("remember_fact", { fact: "Secret of A" })] }, {}).llm, a, NOW);
+    await runTurn(db, fakeLlm({ toolCalls: [call("remember_fact", { fact: "Secret of A" })] }, {}).llm, noApi, a, NOW);
     const [fact] = await listFacts(db, a);
-    await runTurn(db, fakeLlm({ toolCalls: [call("forget_fact", { id: fact!.id })] }, {}).llm, b, NOW);
+    await runTurn(db, fakeLlm({ toolCalls: [call("forget_fact", { id: fact!.id })] }, {}).llm, noApi, b, NOW);
     expect(await listFacts(db, a)).toHaveLength(1);
     expect(await listFacts(db, b)).toHaveLength(0);
   });
@@ -77,23 +88,96 @@ describe("runTurn", () => {
     const failing: Llm = async () => {
       throw new Error("down");
     };
-    await expect(runTurn(db, failing, t, NOW)).rejects.toThrow("down");
+    await expect(runTurn(db, failing, noApi, t, NOW)).rejects.toThrow("down");
     expect(await count(t)).toBe(0);
   });
 
   it("summarises a long part", async () => {
     const t = await turnFor("hi");
-    for (let i = 0; i * 2 < COMPACTION_THRESHOLD; i++) await runTurn(db, fakeLlm().llm, t, NOW + i);
+    for (let i = 0; i * 2 < COMPACTION_THRESHOLD; i++) await runTurn(db, fakeLlm().llm, noApi, t, NOW + i);
     const after = fakeLlm({ content: "the summary" });
-    await runTurn(db, after.llm, t, NOW + 100);
+    await runTurn(db, after.llm, noApi, t, NOW + 100);
     expect(after.seen[1]!.map((m) => m.role)).toEqual(["system", "system", "user"]);
     expect(after.seen[1]![1]!.content).toContain("the summary");
+  });
+
+  it("tells the model who is talking", async () => {
+    const t = await turnFor("hello");
+    const model = fakeLlm();
+    await runTurn(db, model.llm, noApi, t, NOW);
+    expect(model.seen[0]![0]!.content).toContain("You are talking with Alice.");
+  });
+
+  it("calls people by their first name and keeps the full name for when asked", async () => {
+    const t = await turnFor("hello");
+    await db.prepare("UPDATE tenant_user SET name = 'bob tan' WHERE id = ?").bind(t.userId).run();
+    const model = fakeLlm();
+    await runTurn(db, model.llm, noApi, { ...t, userName: "bob tan" }, NOW);
+    expect(model.seen[0]![0]!.content).toContain("You are talking with Bob.");
+    expect(model.seen[0]![0]!.content).toContain("- Bob: full name Bob Tan");
+  });
+
+  it("shows the model the photo once and stores only a mark", async () => {
+    const t = await turnFor("");
+    await env.PHOTOS.put(`${t.householdId}/${t.userId}/p1`, new Uint8Array([0xff, 0xd8, 0xff]));
+    const first = fakeLlm();
+    await runTurn(db, first.llm, noApi, { ...t, imageId: "p1" }, NOW, env.PHOTOS);
+    expect(first.seen[0]!.at(-1)!.content).toEqual([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/" } }, { type: "text", text: "[photo]" }]);
+    const second = fakeLlm();
+    await runTurn(db, second.llm, noApi, { ...t, message: "yes" }, NOW + 10);
+    expect(second.seen[0]![1]!.content).toBe("[photo]");
+  });
+
+  it("cannot read someone else's photo", async () => {
+    const a = await turnFor("");
+    const b = await turnFor("");
+    await env.PHOTOS.put(`${a.householdId}/${a.userId}/p2`, new Uint8Array([1]));
+    await expect(runTurn(db, fakeLlm().llm, noApi, { ...b, imageId: "p2" }, NOW, env.PHOTOS)).rejects.toThrow("photo not found");
+  });
+
+  it("gives the model the household's categories", async () => {
+    const t = await turnFor("hello");
+    const api: Api = async () => ({ ok: true, data: { categories: [{ id: "k1", name: "Groceries", group: "Food", type: "expense" }] } });
+    const model = fakeLlm();
+    await runTurn(db, model.llm, api, t, NOW);
+    expect(model.seen[0]![0]!.content).toContain("- expense, Food > Groceries, k1");
+  });
+
+  it("reads records without drawing fields or a long settled history", async () => {
+    const t = await turnFor("bills?");
+    const bills = Array.from({ length: 15 }, (_, i) => ({ id: `b${i}`, color: "#000", settled: i > 0 }));
+    const api: Api = async (path) => ({ ok: true, data: path === "cc-bills" ? { bills } : {} });
+    const model = fakeLlm({ content: "", toolCalls: [call("list_credit_card_bills", {})] }, {});
+    await runTurn(db, model.llm, api, t, NOW);
+    const answer = JSON.parse(model.seen[1]!.at(-1)!.content as string);
+    expect(answer.bills).toHaveLength(11);
+    expect(answer.bills[0]).toEqual({ id: "b0", settled: false });
+  });
+
+  it("records a transaction through the API", async () => {
+    const t = await turnFor("yes");
+    const { api, calls } = fakeApi();
+    const args = { type: "expense", date: "2027-01-15", name: "Coffee", amount: 25000, category_id: "k", account_id: "a" };
+    const model = fakeLlm({ content: "", toolCalls: [call("create_transaction", args)] }, { content: "Saved" });
+    expect(await runTurn(db, model.llm, api, t, NOW)).toBe("Saved");
+    expect(calls).toEqual([["categories", undefined], ["transaction-create", args]]);
+  });
+
+  it("says what was saved when the model fails afterwards", async () => {
+    const t = await turnFor("yes");
+    let asked = 0;
+    const llm: Llm = async () => {
+      if (asked++) throw new Error("down");
+      return { content: "", toolCalls: [call("create_transfer", { name: "Top up", amount: 1000 })] };
+    };
+    expect(await runTurn(db, llm, fakeApi().api, t, NOW)).toContain("Saved: Top up 1000");
+    expect(await count(t)).toBe(4);
   });
 
   it("stops a model that only calls tools", async () => {
     const t = await turnFor("loop");
     const looping: Llm = async () => ({ content: "", toolCalls: [call("nope", {})] });
-    expect(await runTurn(db, looping, t, NOW)).toContain("could not finish");
+    expect(await runTurn(db, looping, noApi, t, NOW)).toContain("could not finish");
   });
 });
 

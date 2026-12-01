@@ -12,7 +12,9 @@ This worker has no public address. It shares the D1 database `latte-finance-db`;
 - `src/session.ts`: the Durable Object, one turn at a time.
 - `src/agent.ts`: the tool loop.
 - `src/memory.ts`: short-term (sessions, summaries) and long-term (facts) memory.
-- `src/tools.ts`: tools. Memory only for now.
+- `src/tools.ts`: tools. Memory, listing accounts and categories, and recording an expense, income, transfer or multi-item receipt.
+- `src/photo.ts`: reads a photo from the `latte-finance-receipts` R2 bucket.
+- `src/api.ts`: calls the API worker's `agent/` routes (`AgentApi` entrypoint, service binding only), as the person talking.
 - `src/llm.ts`: DeepSeek.
 
 ## Develop
@@ -32,5 +34,6 @@ npx wrangler dev -c wrangler.toml -c ../latte_finance_agent/wrangler.toml
 
 ## Deploy
 
-Deploy this worker before the API worker: the API worker binds to it by name.
+The two workers bind to each other. For a new setup, deploy this worker once without its `API` binding, then the API worker, then this one.
+After that, when the `agent/` routes change, deploy the API worker first.
 Set the secret once with `wrangler secret put SOLMS_V2_DEEPSEEK_KEY`.

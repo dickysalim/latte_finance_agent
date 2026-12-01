@@ -17,6 +17,17 @@ binding = "DB"
 database_name = "latte-finance-db"
 database_id = "ef71aaf7-4237-40ad-9158-7189639d38e0"
 
+# The API worker's agent/ routes. Deploy that worker first.
+[[services]]
+binding = "API"
+service = "latte-finance-worker"
+entrypoint = "AgentApi"
+
+# Photos sent to Solms, put there by the API worker.
+[[r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "latte-finance-receipts"
+
 [[durable_objects.bindings]]
 name = "CHAT_SESSION"
 class_name = "ChatSession"

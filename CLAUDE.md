@@ -10,5 +10,6 @@ This repo is **public**. Treat every file, commit and log line as world-readable
 - No public route: only the API worker calls this one. The API worker does the authentication.
 - Every query is limited to the household id of the turn.
 - Schema changes are new migrations in `latte_finance_worker/migrations`, never here.
-- Finance tools will use the API worker's `agent/` routes, kept apart from the app's routes.
+- Finance tools use the API worker's `agent/` routes, kept apart from the app's routes. The person comes from the turn, never from the model.
+- Solms saves money records only after the person confirms.
 - Before every commit: `npm test`, `npm run typecheck`, and read `git diff --cached`.

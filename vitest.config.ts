@@ -8,7 +8,11 @@ export default defineConfig(async () => {
     plugins: [
       cloudflareTest({
         wrangler: { configPath: "./wrangler.toml" },
-        miniflare: { bindings: { TEST_MIGRATIONS: migrations, SOLMS_V2_DEEPSEEK_KEY: "test-key-not-real" } },
+        miniflare: {
+          bindings: { TEST_MIGRATIONS: migrations, SOLMS_V2_DEEPSEEK_KEY: "test-key-not-real" },
+          // The API worker is another repository: stand in for it.
+          serviceBindings: { API: () => Response.json({}) as any },
+        },
       }),
     ],
     test: { setupFiles: ["./test/apply-migrations.ts"], testTimeout: 20000 },
