@@ -23,6 +23,9 @@ const ENTRY = {
   description: { type: "string", maxLength: 500 },
 };
 
+/** What Solms says the moment Confirm is pressed: written now, so it is in their language and costs no extra call. */
+const DONE = { type: "string", maxLength: 200, description: "One short cheerful line to show after they press Confirm and it is saved, in their language" };
+
 /** Tools that propose a money record. */
 const PROPOSALS: Record<string, Kind> = { propose_transaction: "transaction", propose_transfer: "transfer", propose_receipt: "receipt" };
 
@@ -52,8 +55,9 @@ export const TOOLS: ToolSpec[] = [
       category_id: ID_OF("list_categories, of the same type"),
       account_id: ID_OF("list_accounts"),
       installment_term: { type: "integer", description: "Months, only for a credit card installment expense" },
+      done_message: DONE,
     },
-    ["type", "date", "amount", "name", "category_id", "account_id"],
+    ["type", "date", "amount", "name", "category_id", "account_id", "done_message"],
   ),
   spec(
     "propose_receipt",
@@ -71,14 +75,15 @@ export const TOOLS: ToolSpec[] = [
           required: ["name", "amount", "category_id"],
         },
       },
+      done_message: DONE,
     },
-    ["account_id", "date", "items"],
+    ["account_id", "date", "items", "done_message"],
   ),
   spec(
     "propose_transfer",
     "Show a move of money between two of the household's accounts as a card the person can Confirm.",
-    { ...ENTRY, from_account_id: ID_OF("list_accounts"), to_account_id: ID_OF("list_accounts") },
-    ["date", "amount", "name", "from_account_id", "to_account_id"],
+    { ...ENTRY, from_account_id: ID_OF("list_accounts"), to_account_id: ID_OF("list_accounts"), done_message: DONE },
+    ["date", "amount", "name", "from_account_id", "to_account_id", "done_message"],
   ),
   spec("remember_fact", "Save a lasting fact, preference or rule about this household.", { fact: FACT, category: { type: "string", enum: CATEGORIES } }, ["fact"]),
   spec("update_fact", "Correct a saved fact.", { id: ID, fact: FACT }, ["id", "fact"]),

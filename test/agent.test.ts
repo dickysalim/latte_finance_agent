@@ -165,11 +165,13 @@ describe("runTurn", () => {
   it("proposes without saving, under its reply", async () => {
     const t = await turnFor("latte 25k");
     const asked: string[] = [];
-    const answer = await runTurn(db, proposing(expense), (path, body) => (asked.push(path), household(path, body)), t, NOW);
+    const answer = await runTurn(db, proposing({ ...expense, done_message: "Saved!" }), (path, body) => (asked.push(path), household(path, body)), t, NOW);
     expect(answer.proposals).toMatchObject([{ kind: "transaction", title: "Latte", amount: 25000, account: "Bank", account_icon: "bank", category: "Coffee", icon: "C", color: "#FFE3E3", status: "pending" }]);
     expect(asked.every((path) => path === "accounts" || path === "categories")).toBe(true);
     const row = await db.prepare("SELECT p.status, m.content FROM agent_proposal p JOIN agent_short_term_memory m ON m.id = p.message_id WHERE p.user_id = ?").bind(t.userId).first();
     expect(row).toEqual({ status: "pending", content: "Check it" });
+    const kept = await db.prepare("SELECT payload FROM agent_proposal WHERE user_id = ?").bind(t.userId).first<{ payload: string }>();
+    expect(JSON.parse(kept!.payload).done_message).toBe("Saved!");
   });
 
   it("closes a card the person replied to: revised when there is a new one, else cancelled", async () => {

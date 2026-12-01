@@ -46,7 +46,9 @@ export async function propose(api: Api, kind: Kind, args: Args): Promise<Proposa
   const account = (id: unknown) => accounts.find((a) => a.id === id) ?? refuse("no such account: use an id from list_accounts");
   const category = (id: unknown, type: string) =>
     categories.find((k) => k.id === id && k.type === type) ?? refuse(`no such ${type} category: use an id from CATEGORIES`);
-  const made = (payload: object, card: Omit<Card, "kind">): Proposal => ({ id: crypto.randomUUID(), kind, payload, card: { kind, ...card } });
+  // Kept with the payload, not on the card: it is only said once the money is saved.
+  const done_message = text(args.done_message, 200);
+  const made = (payload: object, card: Omit<Card, "kind">): Proposal => ({ id: crypto.randomUUID(), kind, payload: { ...payload, done_message }, card: { kind, ...card } });
   const description = text(args.description, 500);
   const on = date(args.date);
 
