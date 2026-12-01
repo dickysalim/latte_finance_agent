@@ -1,0 +1,2 @@
+# Copy to .dev.vars (git-ignored) and fill in. Production: `wrangler secret put SOLMS_V2_DEEPSEEK_KEY`.
+SOLMS_V2_DEEPSEEK_KEY=your-key-here

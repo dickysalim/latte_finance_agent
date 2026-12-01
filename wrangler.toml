@@ -1,0 +1,29 @@
+name = "latte-finance-agent"
+account_id = "c9cb13e9ce172aecf02828557cd72f20"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+# No public address on purpose: only the API worker reaches this one, through a service binding.
+workers_dev = false
+preview_urls = false
+
+[vars]
+DEEPSEEK_MODEL = "deepseek-flash"
+
+# Shared with latte-finance-worker, which owns the schema and its migrations.
+[[d1_databases]]
+binding = "DB"
+database_name = "latte-finance-db"
+database_id = "ef71aaf7-4237-40ad-9158-7189639d38e0"
+
+[[durable_objects.bindings]]
+name = "CHAT_SESSION"
+class_name = "ChatSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatSession"]
+
+[observability]
+enabled = true
