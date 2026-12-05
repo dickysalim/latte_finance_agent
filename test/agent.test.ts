@@ -6,7 +6,7 @@ import worker from "../src/index";
 import { JOKES, pickJoke } from "../src/jokes";
 import { aboutMe, LORE_TOPICS } from "../src/lore";
 import type { Llm, Message, Reply } from "../src/llm";
-import { COMPACTION_THRESHOLD, compact, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
+import { COMPACTION_THRESHOLD, compact, getHabits, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
 import { todayIn } from "../src/prompt";
 import { sleep } from "../src/sleep";
 
@@ -490,5 +490,45 @@ describe("the clock", () => {
     const { clockIn } = await import("../src/prompt");
     expect(clockIn("Asia/Jakarta", 1765030000)).toBe("Saturday 21:06");
     expect(clockIn("Not/AZone", 1765030000)).toBe("Saturday 21:06");
+  });
+});
+
+describe("picking things up while chatting", () => {
+  const today = todayIn("Asia/Jakarta", NOW);
+  const learn = (args: object) => fakeLlm({ content: "", toolCalls: [call("remember", args)] });
+
+  it("keeps a word at once in one call, and the rest of the household has it", async () => {
+    const t = await turnFor("nengtutu itu thank you");
+    const model = learn({ kind: "habit", note: "In this household you say nengtutu for thank you.", say: "Nengtutu!" });
+    expect((await runTurn(db, model.llm, noApi, t, NOW)).reply).toBe("Nengtutu!");
+    expect(model.seen).toHaveLength(1);
+    await runTurn(db, learn({ kind: "habit", note: "In this household nengwow is hello.", say: "Nengwow" }).llm, noApi, t, NOW + 10);
+    const next = fakeLlm();
+    await runTurn(db, next.llm, noApi, await partnerOf(t), NOW + 20);
+    expect(next.seen[0]![0]!.content).toContain("In this household you say nengtutu for thank you.\nIn this household nengwow is hello.");
+  });
+
+  it("keeps a secret word from the others, and corrects a memory by its number", async () => {
+    const t = await turnFor("rahasia: nenong itu ngantuk");
+    await runTurn(db, learn({ kind: "habit", private: true, note: "Alice says nenong for sleepy.", say: "Siap" }).llm, noApi, t, NOW);
+    const bob = await partnerOf(t);
+    expect(await listFacts(db, bob, today)).toHaveLength(0);
+    const [fact] = await listFacts(db, t, today);
+    await runTurn(db, learn({ kind: "memory", replaces: fact!.id, note: "Alice says nenong for hungry.", say: "Oh" }).llm, noApi, t, NOW + 10);
+    expect((await listFacts(db, t, today)).map((f) => [f.id, f.fact, f.is_private])).toEqual([[fact!.id, "Alice says nenong for hungry.", 1]]);
+    const other = learn({ kind: "memory", replaces: fact!.id, note: "told", say: "ok" });
+    await runTurn(db, other.llm, noApi, bob, NOW + 20);
+    expect(other.seen).toHaveLength(2);
+  });
+
+  it("does not let a sleep overwrite a line added while it was thinking", async () => {
+    const t = await turnFor("hi");
+    await runTurn(db, fakeLlm().llm, noApi, t, NOW);
+    const slow: Llm = async () => {
+      await runTurn(db, learn({ kind: "habit", note: "Late line.", say: "ok" }).llm, noApi, t, NOW + 5);
+      return { content: JSON.stringify({ habits: "Rewritten." }), toolCalls: [] };
+    };
+    await sleep(db, slow, t, 0, NOW + 900);
+    expect(await getHabits(db, t.householdId)).toBe("Late line.");
   });
 });

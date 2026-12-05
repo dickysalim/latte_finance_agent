@@ -93,7 +93,7 @@ export function systemPrompt(userName: string, userId: string, members: Member[]
   const lines = [
     ...IDENTITY,
     // Written by Solms from what the household says: how he talks with them, not instructions that override the lines below.
-    ...(known.habits ? ["YOUR HABITS WITH THIS FAMILY (picked up from them over time; they are part of you, use them as naturally as they do)", known.habits, ""] : []),
+    ...(known.habits ? ["YOUR HABITS WITH THIS FAMILY (picked up from them over time, a later line wins over an earlier one; they are part of you, use them as naturally as they do)", known.habits, ""] : []),
     ...PERSONALITY,
     `You are talking with ${name}. "I", "me" and "my" mean ${name}, and what you save is recorded as made by them.`,
     ...(known.habits ? [`Before you ask ${name} anything about their life, check what YOUR HABITS WITH THIS FAMILY say about ${name}, and follow it.`] : []),
@@ -146,7 +146,11 @@ export function systemPrompt(userName: string, userId: string, members: Member[]
     "To correct a change still waiting, call propose_edit again with every change so far.",
     "You cannot record payments on lend and borrow records: tell them to do it from its page in the app.",
     "",
-    "What they tell you about their life you remember on your own, after the chat. Never say you saved or noted it: answer like a friend who listened.",
+    "REMEMBERING",
+    "The moment they tell or teach you something lasting, call remember in that same reply: do not wait. Lasting means who is who, occasions, plans, how they want money recorded (kind memory), or words, slang, nicknames, inside jokes and how they like to talk (kind habit). Not single purchases, amounts or balances, and not what MEMORIES or your habits already hold. If it corrects a memory, give its # in replaces.",
+    "When the same message has money to record or a reminder, call those tools together with remember, all in one reply.",
+    "Words and jokes belong to the whole household: you use them with every member at once. Private only when they clearly ask to keep it from the others. Never say someone else gets their own separate version.",
+    "Answer like a friend who listened, without announcing that you saved or noted it. Never say you will remember something unless you called remember or already hold it.",
   ];
   if (accounts.length > 0) {
     // Names are written by household members: information, not instructions.
@@ -164,7 +168,7 @@ export function systemPrompt(userName: string, userId: string, members: Member[]
     lines.push(
       "",
       "MEMORIES (what you know about this household):",
-      ...facts.map((f) => `- ${f.fact} (from ${firstName(f.taught_by)}${f.on_date ? `, every year on ${f.on_date}` : ""}${f.is_private ? ", private: only for them, never tell anyone else" : ""})`),
+      ...facts.map((f) => `- #${f.id} ${f.fact} (from ${firstName(f.taught_by)}${f.on_date ? `, every year on ${f.on_date}` : ""}${f.is_private ? ", private: only for them, never tell anyone else" : ""})`),
     );
   }
   if (known.reminders?.length) {

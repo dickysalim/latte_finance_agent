@@ -157,10 +157,26 @@ export async function getHabits(db: D1Database, householdId: string): Promise<st
   return (await db.prepare("SELECT habits FROM agent_household_habit WHERE household_id = ?").bind(householdId).first<{ habits: string }>())?.habits ?? "";
 }
 
-export const setHabits = (db: D1Database, householdId: string, habits: string) =>
+/** The whole text rewritten, unless a line was added since `was` was read: that line must not be lost. */
+export const setHabits = (db: D1Database, householdId: string, habits: string, was: string) =>
   db
-    .prepare("INSERT INTO agent_household_habit (household_id, habits) VALUES (?, ?) ON CONFLICT (household_id) DO UPDATE SET habits = excluded.habits, updated_at = unixepoch()")
-    .bind(householdId, habits);
+    .prepare("INSERT INTO agent_household_habit (household_id, habits) VALUES (?, ?) ON CONFLICT (household_id) DO UPDATE SET habits = excluded.habits, updated_at = unixepoch() WHERE agent_household_habit.habits = ?")
+    .bind(householdId, habits, was);
+
+export const MAX_HABITS = 1000;
+
+/** One more line at the end, in a single statement so two people chatting never overwrite each other. False when full. */
+export async function addHabit(db: D1Database, householdId: string, line: string): Promise<boolean> {
+  const { meta } = await db
+    .prepare(
+      `INSERT INTO agent_household_habit (household_id, habits) VALUES (?1, ?2)
+       ON CONFLICT (household_id) DO UPDATE SET habits = CASE habits WHEN '' THEN ?2 ELSE habits || char(10) || ?2 END, updated_at = unixepoch()
+       WHERE length(habits) + 1 + length(?2) <= ?3`,
+    )
+    .bind(householdId, line, MAX_HABITS)
+    .run();
+  return meta.changes > 0;
+}
 
 const SOON_DAYS = 14;
 

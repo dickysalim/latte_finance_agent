@@ -5,6 +5,7 @@ import type { ToolCall, ToolSpec } from "./llm";
 import { pickJoke } from "./jokes";
 import { aboutMe, LORE_TOPICS } from "./lore";
 import { listMembers, searchChat, type Who } from "./memory";
+import { remember } from "./remember";
 import { closeReminder, setReminder } from "./reminders";
 import { propose, Refused, type Context, type Kind, type Proposal } from "./proposal";
 import { clockIn, todayIn } from "./prompt";
@@ -47,7 +48,7 @@ const PROPOSALS: Record<string, Kind> = {
 /** The tool for when they drop what is waiting. */
 export const CANCEL = "cancel_proposal";
 /** Calls whose success tells the model nothing new: with words already written beside them, the turn can end there. */
-export const SETTLES = new Set([...Object.keys(PROPOSALS), CANCEL, "set_reminder", "close_reminder"]);
+export const SETTLES = new Set([...Object.keys(PROPOSALS), CANCEL, "set_reminder", "close_reminder", "remember"]);
 /** Calls that only read, so several in one message can run at the same time. */
 export const onlyReads = (name: string) => Object.hasOwn(READS, name) || ["list_transactions", "list_accounts", "list_categories", "search_chat", "summarize_spending"].includes(name);
 /** Optional on a payment: only what they said. */
@@ -175,6 +176,20 @@ export const TOOLS: ToolSpec[] = [
   spec("search_chat", "Look up earlier chat between you and this person. Newest first.", { words: { type: "string", maxLength: 100, description: "Words to look for; leave out for the latest messages" }, before: { ...DAY, description: "Only messages before this day, YYYY-MM-DD" } }, []),
   spec("get_joke", "A good joke or riddle to tell. Call it every time they ask for a joke, a riddle or a tebak-tebakan.", { language: { type: "string", enum: ["id", "en"], description: "The conversation's language" } }, ["language"]),
   spec("about_me", "Your own story, one topic at a time. Call it before you tell them anything about yourself beyond what YOUR STORY says; other for anything not listed.", { topic: { type: "string", enum: [...LORE_TOPICS, "other"] } }, ["topic"]),
+  spec(
+    "remember",
+    "Keep something lasting they just told or taught you, at once.",
+    {
+      note: { type: "string", maxLength: 500, description: "One short sentence, keeping the meaning in their own word: never translate or guess it. A habit is written to yourself for the whole household, at most 200 characters, like: In this household you say \"makacih\" for thank you." },
+      kind: { type: "string", enum: ["memory", "habit"], description: "habit: words, slang, jokes, ways of talking. memory: facts about their life and how to record money." },
+      on_date: { type: "string", description: "MM-DD, for a day that comes back every year" },
+      expires_on: { type: "string", description: "YYYY-MM-DD, for something that stops mattering" },
+      private: { type: "boolean", description: "Only when they asked to keep it from the others" },
+      replaces: { type: "integer", description: "The # of the memory this corrects" },
+      say: { type: "string", maxLength: 300, description: "Your reply to what they said, in the way you two talk, without mentioning that you keep it. Empty if you first need another tool's answer." },
+    },
+    ["note", "kind", "say"],
+  ),
   spec(CANCEL, "Close the cards still waiting, when they say they do not want them saved.", {}, []),
   spec(
     "set_reminder",
@@ -238,6 +253,8 @@ export async function executeTool(db: D1Database, api: Api, who: Who, call: Tool
         return forModel((await api("categories")).data);
       case "set_reminder":
         return setReminder(db, who, await listMembers(db, who), args, ctx.today);
+      case "remember":
+        return remember(db, who, args, ctx.today);
       case "close_reminder":
         return closeReminder(db, who, args.id);
       case "summarize_spending": {

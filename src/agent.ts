@@ -93,7 +93,8 @@ export async function runTurn(db: D1Database, llm: Llm, api: Api, turn: Turn, no
         return "";
       }
     });
-    const said = answer.content.trim() || says.filter(Boolean).at(-1) || "";
+    // A card's words ask for Confirm, so they come before those beside something remembered.
+    const said = answer.content.trim() || says.filter((s, n) => s && answer.toolCalls[n]!.function.name !== "remember").at(-1) || says.filter(Boolean).at(-1) || "";
     let settled = said !== "";
     for (const [n, call] of answer.toolCalls.entries()) {
       dropped ||= call.function.name === CANCEL;
@@ -103,7 +104,7 @@ export async function runTurn(db: D1Database, llm: Llm, api: Api, turn: Turn, no
       added.push({ role: "tool", content: result, tool_call_id: call.id });
       settled &&= SETTLES.has(call.function.name) && !result.startsWith("Error");
     }
-    // Only cards or reminders, all made, with his words already beside them: the next call would learn nothing, so it is skipped.
+    // Only cards, reminders or things to remember, all made, with his words already beside them: the next call would learn nothing, so it is skipped.
     // The words move to the closing message, where the chat and the cards look for them.
     if (settled) {
       step.content = "";
