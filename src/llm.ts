@@ -13,15 +13,17 @@ export type ToolSpec = { type: "function"; function: { name: string; description
 
 export type Reply = { content: string; toolCalls: ToolCall[] };
 
-export type Llm = (messages: Message[], tools?: ToolSpec[]) => Promise<Reply>;
+/** `json`: the answer is one JSON object, for background work. */
+export type Llm = (messages: Message[], tools?: ToolSpec[], json?: boolean) => Promise<Reply>;
 
 export const deepseek =
   (env: Cloudflare.Env): Llm =>
-  async (messages, tools) => {
+  async (messages, tools, json) => {
     const res = await fetch("https://api.deepseek.com/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${env.SOLMS_V2_DEEPSEEK_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: env.DEEPSEEK_MODEL, messages, tools, max_tokens: 4000, thinking: { type: "disabled" } }),
+      body: JSON.stringify({ model: env.DEEPSEEK_MODEL, messages, tools, max_tokens: 4000, // A JSON answer is background work (sleeping on a chat): nobody waits, so it may think first.
+      thinking: { type: json ? "enabled" : "disabled" }, ...(json ? { response_format: { type: "json_object" } } : {}) }),
       signal: AbortSignal.timeout(90_000),
     });
     // The status only: an error body can repeat what the user wrote.

@@ -1,11 +1,14 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { runTurn, type Turn } from "../src/agent";
+import { greet, runTurn, type Turn } from "../src/agent";
 import type { Api } from "../src/api";
 import worker from "../src/index";
 import { JOKES, pickJoke } from "../src/jokes";
+import { aboutMe, LORE_TOPICS } from "../src/lore";
 import type { Llm, Message, Reply } from "../src/llm";
-import { COMPACTION_THRESHOLD, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
+import { COMPACTION_THRESHOLD, compact, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
+import { todayIn } from "../src/prompt";
+import { sleep } from "../src/sleep";
 
 const db = env.DB;
 /** Records what Solms asks the API to do. */
@@ -43,9 +46,31 @@ function fakeLlm(...script: Partial<Reply>[]) {
   return { llm, seen };
 }
 
+/** Another person in the same household. */
+async function partnerOf(t: Turn): Promise<Turn> {
+  const userId = crypto.randomUUID();
+  await db.prepare("INSERT INTO tenant_user (id, email, email_verified_at, username, name) VALUES (?, ?, unixepoch(), ?, 'bob')").bind(userId, `bob-${userId}@example.com`, `bob${++n}`).run();
+  await db.prepare("INSERT INTO tenant_household_member (household_id, user_id) VALUES (?, ?)").bind(t.householdId, userId).run();
+  await db.prepare("UPDATE tenant_user SET household_id = ?, home_household_id = ? WHERE id = ?").bind(t.householdId, t.householdId, userId).run();
+  return { ...t, userId, userName: "bob" };
+}
+
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const count = async (t: Turn) =>
   (await db.prepare("SELECT count(*) c FROM agent_short_term_memory WHERE user_id = ?").bind(t.userId).first<{ c: number }>())!.c;
+
+describe("greeting", () => {
+  it("speaks first from the earlier chat, without tools or anything stored", async () => {
+    const t = await turnFor("yo, coffee 25k");
+    await runTurn(db, fakeLlm().llm, noApi, t, NOW);
+    const before = await count(t);
+    const model = fakeLlm({ content: "[greeting] Yo, what's up?" });
+    const answer = await greet(db, model.llm, { ...t, message: "", greet: true }, NOW + 3600);
+    expect(answer).toEqual({ reply: "Yo, what's up?", mood: "greeting", proposals: [] });
+    expect(model.seen[0]!.map((m) => m.content)).toContain("yo, coffee 25k");
+    expect(await count(t)).toBe(before);
+  });
+});
 
 describe("past records", () => {
   const record = { id: "t1", date: "2026-01-05", name: "Coffee", description: "", amount: 25000, type: "expense", installment_term: 0, receipt_id: "-", vendor_name: "", ref_type: "no_ref", category_id: "k1", category_name: "Food", account_id: "a1", account_name: "Bank", other_account_id: null, other_account_name: null };
@@ -130,6 +155,20 @@ describe("jokes", () => {
   });
 });
 
+describe("his story", () => {
+  const who = { householdId: "h1", userId: "u1" } as any;
+  const noneTold: any = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) };
+  it("tells the next piece someone has not heard, then lets them go gracefully", async () => {
+    for (const t of LORE_TOPICS) expect(await aboutMe(noneTold, who, t)).toContain(`[story ${t}.0]`);
+    const second = await aboutMe(noneTold, who, "parents", "[story parents.0] King Aurelio and Queen Penny.");
+    expect(second).toContain("[story parents.1]");
+    expect(second).toContain("Already told them: King Aurelio");
+    expect(await aboutMe(noneTold, who, "love", "[story love.0]")).toContain("fuzzy on the details");
+    expect(await aboutMe(noneTold, who, "other")).toContain("fuzzy on the details");
+    expect(await aboutMe(noneTold, who, "__proto__")).toContain("fuzzy on the details");
+  });
+});
+
 describe("runTurn", () => {
   it("replies and keeps the conversation for the next turn", async () => {
     const t = await turnFor("hello");
@@ -150,26 +189,6 @@ describe("runTurn", () => {
     expect(later.seen[0]).toHaveLength(2);
   });
 
-  it("runs a memory tool and offers the fact next time", async () => {
-    const t = await turnFor("I pay food with cash");
-    await runTurn(db, fakeLlm({ content: "", toolCalls: [call("remember_fact", { fact: "Food is paid with cash" })] }, { content: "Noted" }).llm, noApi, t, NOW);
-    expect(await listFacts(db, t)).toHaveLength(1);
-    expect(await count(t)).toBe(4);
-    const next = fakeLlm();
-    await runTurn(db, next.llm, noApi, t, NOW + 10);
-    expect(next.seen[0]![0]!.content).toContain("Food is paid with cash");
-  });
-
-  it("cannot touch another household's memory", async () => {
-    const a = await turnFor("a");
-    const b = await turnFor("b");
-    await runTurn(db, fakeLlm({ toolCalls: [call("remember_fact", { fact: "Secret of A" })] }, {}).llm, noApi, a, NOW);
-    const [fact] = await listFacts(db, a);
-    await runTurn(db, fakeLlm({ toolCalls: [call("forget_fact", { id: fact!.id })] }, {}).llm, noApi, b, NOW);
-    expect(await listFacts(db, a)).toHaveLength(1);
-    expect(await listFacts(db, b)).toHaveLength(0);
-  });
-
   it("stores nothing when the model fails", async () => {
     const t = await turnFor("hello");
     const failing: Llm = async () => {
@@ -182,10 +201,15 @@ describe("runTurn", () => {
   it("summarises a long part", async () => {
     const t = await turnFor("hi");
     for (let i = 0; i * 2 < COMPACTION_THRESHOLD; i++) await runTurn(db, fakeLlm().llm, noApi, t, NOW + i);
-    const after = fakeLlm({ content: "the summary" });
-    await runTurn(db, after.llm, noApi, t, NOW + 100);
-    expect(after.seen[1]!.map((m) => m.role)).toEqual(["system", "system", "user"]);
-    expect(after.seen[1]![1]!.content).toContain("the summary");
+    // The summary is made after the reply, never while someone waits.
+    const during = fakeLlm();
+    await runTurn(db, during.llm, noApi, t, NOW + 100);
+    expect(during.seen).toHaveLength(1);
+    await compact(db, fakeLlm({ content: "the summary" }).llm, t, NOW + 101);
+    const after = fakeLlm();
+    await runTurn(db, after.llm, noApi, t, NOW + 102);
+    expect(after.seen[0]!.map((m) => m.role)).toEqual(["system", "system", "user"]);
+    expect(after.seen[0]![1]!.content).toContain("the summary");
   });
 
   it("tells the model who is talking", async () => {
@@ -206,10 +230,13 @@ describe("runTurn", () => {
 
   it("shows the model the photo once and stores only a mark", async () => {
     const t = await turnFor("");
-    await env.PHOTOS.put(`${t.householdId}/${t.userId}/p1`, new Uint8Array([0xff, 0xd8, 0xff]));
+    const photo = crypto.randomUUID();
+    await env.PHOTOS.put(`${t.householdId}/${t.userId}/${photo}`, new Uint8Array([0xff, 0xd8, 0xff]));
     const first = fakeLlm();
-    await runTurn(db, first.llm, noApi, { ...t, imageId: "p1" }, NOW, env.PHOTOS);
+    await runTurn(db, first.llm, noApi, { ...t, imageId: photo }, NOW, env.PHOTOS);
     expect(first.seen[0]!.at(-1)!.content).toEqual([{ type: "image_url", image_url: { url: "data:image/jpeg;base64,/9j/" } }, { type: "text", text: "[photo]" }]);
+    const kept = await db.prepare("SELECT role, image_id FROM agent_short_term_memory WHERE user_id = ? AND image_id IS NOT NULL").bind(t.userId).all();
+    expect(kept.results).toEqual([{ role: "user", image_id: photo }]);
     const second = fakeLlm();
     await runTurn(db, second.llm, noApi, { ...t, message: "yes" }, NOW + 10);
     expect(second.seen[0]![1]!.content).toBe("[photo]");
@@ -259,6 +286,19 @@ describe("runTurn", () => {
     expect(row).toEqual({ status: "pending", content: "Check it" });
     const kept = await db.prepare("SELECT payload FROM agent_proposal WHERE user_id = ?").bind(t.userId).first<{ payload: string }>();
     expect(JSON.parse(kept!.payload).done_message).toBe("Saved!");
+  });
+
+  it("ends the turn at a card made with its words beside it, and asks again when it failed", async () => {
+    const t = await turnFor("latte 25k");
+    const quick = fakeLlm({ content: "", toolCalls: [call("propose_transaction", { ...expense, say: "Cek dulu ya" })] });
+    const answer = await runTurn(db, quick.llm, household, t, NOW);
+    expect(quick.seen).toHaveLength(1);
+    expect(answer.reply).toBe("Cek dulu ya");
+    const row = await db.prepare("SELECT m.content FROM agent_proposal p JOIN agent_short_term_memory m ON m.id = p.message_id WHERE p.user_id = ?").bind(t.userId).first();
+    expect(row).toEqual({ content: "Cek dulu ya" });
+    const failed = fakeLlm({ content: "Cek dulu ya", toolCalls: [call("propose_transaction", { ...expense, account_id: "x" })] }, { content: "Akunnya yang mana?" });
+    expect((await runTurn(db, failed.llm, household, { ...t, message: "kopi 20k" }, NOW + 5)).reply).toBe("Akunnya yang mana?");
+    expect(failed.seen).toHaveLength(2);
   });
 
   it("keeps a card waiting through a question, replaces it with a new one and drops it when asked", async () => {
@@ -315,5 +355,140 @@ describe("fetch", () => {
   it("refuses other paths and incomplete turns", async () => {
     expect((await worker.fetch(new Request("https://agent/"), env)).status).toBe(404);
     expect((await worker.fetch(new Request("https://agent/chat", { method: "POST", body: "{}" }), env)).status).toBe(400);
+  });
+});
+
+describe("sleeping on a chat", () => {
+  const DAY = 86_400;
+  const today = todayIn("Asia/Jakarta", NOW);
+  const json = (v: object) => fakeLlm({ content: JSON.stringify(v) });
+  const nothing = { remember: [], change: [], forget: [], habits: null };
+  it("learns a yearly day and a habit, and brings both into the next chat", async () => {
+    const t = await turnFor("dinner anniv 500k");
+    await runTurn(db, fakeLlm({ content: "Anniversary ya? Selamat!" }).llm, noApi, t, NOW);
+    const soon = todayIn("Asia/Jakarta", NOW + 2 * DAY).slice(5);
+    const model = json({ remember: [{ fact: "Alice and Bob's wedding anniversary", on_date: soon, expires_on: null, private: false }], change: [], forget: [], habits: "You say nengtutu for thank you." });
+    const last = await sleep(db, model.llm, t, 0, NOW + 900);
+    expect(model.seen[0]![1]!.content).toContain(`${today} alice: dinner anniv 500k`);
+    const next = fakeLlm();
+    await runTurn(db, next.llm, noApi, t, NOW + 2000);
+    const system = next.seen[0]![0]!.content as string;
+    expect(system).toContain("You say nengtutu for thank you.");
+    expect(system).toContain(`Alice and Bob's wedding anniversary (from Alice, every year on ${soon})`);
+    expect(system).toContain(`(in 2 days): Alice and Bob's wedding anniversary`);
+    // Nothing new said: no call.
+    const idle = json(nothing);
+    const later = await sleep(db, idle.llm, t, await sleep(db, json(nothing).llm, t, last, NOW + 3000), NOW + 4000);
+    expect(idle.seen).toHaveLength(0);
+    expect(later).toBeGreaterThan(last);
+  });
+
+  it("keeps a private fact for its teller, and lets go of ended ones and bad answers", async () => {
+    const t = await turnFor("jangan bilang Bob, aku beliin jam buat ultahnya");
+    await runTurn(db, fakeLlm().llm, noApi, t, NOW);
+    const bob = await partnerOf(t);
+    await sleep(db, json({
+      remember: [
+        { fact: "Alice is buying Bob a watch as a surprise", on_date: null, expires_on: todayIn("Asia/Jakarta", NOW + 30 * DAY), private: true },
+        { fact: "Trip to Bali", expires_on: todayIn("Asia/Jakarta", NOW + DAY), on_date: "02-30" },
+        { fact: "  " },
+      ],
+    }).llm, t, 0, NOW);
+    expect((await listFacts(db, t, today)).map((f) => [f.fact, f.is_private, f.on_date])).toEqual([["Alice is buying Bob a watch as a surprise", 1, null], ["Trip to Bali", 0, null]]);
+    expect((await listFacts(db, bob, today)).map((f) => f.fact)).toEqual(["Trip to Bali"]);
+    // Bob's sleep cannot see, change or forget Alice's secret.
+    const secret = (await listFacts(db, t, today))[0]!.id;
+    await runTurn(db, fakeLlm().llm, noApi, { ...bob, message: "hi" }, NOW);
+    await sleep(db, json({ ...nothing, forget: [secret], change: [{ id: secret, fact: "told" }] }).llm, bob, 0, NOW);
+    expect((await listFacts(db, t, today))[0]!.fact).toBe("Alice is buying Bob a watch as a surprise");
+    // Two days on, the trip is over.
+    const later = todayIn("Asia/Jakarta", NOW + 2 * DAY);
+    await runTurn(db, fakeLlm().llm, noApi, t, NOW + 2 * DAY);
+    await sleep(db, json(nothing).llm, t, 0, NOW + 2 * DAY);
+    expect((await listFacts(db, t, later)).map((f) => f.fact)).toEqual(["Alice is buying Bob a watch as a surprise"]);
+  });
+
+  it("never reaches another household", async () => {
+    const a = await turnFor("a");
+    const b = await turnFor("b");
+    await runTurn(db, fakeLlm().llm, noApi, a, NOW);
+    await runTurn(db, fakeLlm().llm, noApi, b, NOW);
+    await sleep(db, json({ ...nothing, remember: [{ fact: "Secret of A" }] }).llm, a, 0, NOW);
+    const [fact] = await listFacts(db, a, today);
+    await sleep(db, json({ ...nothing, forget: [fact!.id] }).llm, b, 0, NOW);
+    expect(await listFacts(db, a, today)).toHaveLength(1);
+    expect(await listFacts(db, b, today)).toHaveLength(0);
+  });
+});
+
+describe("reminders", () => {
+  const today = todayIn("Asia/Jakarta", NOW);
+  const tomorrow = todayIn("Asia/Jakarta", NOW + 86_400);
+  const set = (args: object) => fakeLlm({ content: "", toolCalls: [call("set_reminder", args)] }, { content: "Siap" });
+  const said = (m: ReturnType<typeof fakeLlm>) => m.seen[1]!.at(-1)!.content;
+
+  it("for oneself, for a member and for everyone: due ones come up at the greeting, saying who asked", async () => {
+    const alice = await turnFor("remind me");
+    const bob = await partnerOf(alice);
+    const mine = set({ on: tomorrow, note: "Record the bag for Bob" });
+    await runTurn(db, mine.llm, noApi, alice, NOW);
+    expect(said(mine)).toBe(`Reminder set for ${tomorrow}`);
+    await runTurn(db, set({ on: tomorrow, note: "Pay the electricity", for: "Bob" }).llm, noApi, alice, NOW + 1);
+    await runTurn(db, set({ on: tomorrow, note: "Family dinner budget", for: "everyone" }).llm, noApi, alice, NOW + 2);
+    const nobody = set({ on: tomorrow, note: "x", for: "Carol" });
+    await runTurn(db, nobody.llm, noApi, alice, NOW + 3);
+    expect(said(nobody)).toBe("Error: no one called Carol. Members: Alice, Bob");
+
+    // Not yet due: Bob is not told.
+    const early = fakeLlm({ content: "Hi" });
+    await greet(db, early.llm, { ...bob, message: "", greet: true }, NOW);
+    expect(early.seen[0]!.at(-1)!.content).not.toContain("A reminder is DUE");
+    expect(early.seen[0]![0]!.content).not.toContain(", DUE,");
+
+    const next = fakeLlm({ content: "Hi Bob" });
+    await greet(db, next.llm, { ...bob, message: "", greet: true }, NOW + 86_400);
+    const system = next.seen[0]![0]!.content as string;
+    expect(system).toContain(`, DUE, for you, from Alice: Pay the electricity`);
+    expect(system).toContain(`, DUE, for you, from Alice: Family dinner budget`);
+    expect(system).not.toContain("Record the bag");
+    expect(next.seen[0]!.at(-1)!.content).toContain("A reminder is DUE");
+    // Kept in the chat, so "done" or "later" has something to answer.
+    const reply = fakeLlm({ content: "Ok" });
+    await runTurn(db, reply.llm, noApi, { ...bob, message: "udah" }, NOW + 86_400 + 60);
+    expect(reply.seen[0]!.slice(1).map((m) => m.content)).toEqual(["Hi Bob", "udah"]);
+  });
+
+  it("stays until someone it is for closes it, and moves when asked", async () => {
+    const alice = await turnFor("remind me");
+    const bob = await partnerOf(alice);
+    const other = await turnFor("x");
+    await runTurn(db, set({ on: today, note: "Pay the electricity", for: "Bob" }).llm, noApi, alice, NOW);
+    const id = (await db.prepare("SELECT id FROM agent_reminder WHERE household_id = ?").bind(alice.householdId).first<{ id: number }>())!.id;
+    const close = (who: Turn, at: number) => {
+      const m = fakeLlm({ content: "", toolCalls: [call("close_reminder", { id })] }, { content: "Done" });
+      return runTurn(db, m.llm, noApi, { ...who, message: "paid" }, at).then(() => said(m));
+    };
+    expect(await close(other, NOW + 1)).toBe("Error: no such open reminder");
+    const moved = set({ id, on: tomorrow, note: "Pay the electricity" });
+    await runTurn(db, moved.llm, noApi, bob, NOW + 2);
+    expect(said(moved)).toBe(`Reminder #${id} moved to ${tomorrow}`);
+    expect(await close(bob, NOW + 3)).toBe("Closed");
+    expect(await close(alice, NOW + 4)).toBe("Error: no such open reminder");
+    // Everyone: each closes their own.
+    await runTurn(db, set({ on: today, note: "Payday, save first", for: "everyone" }).llm, noApi, alice, NOW + 5);
+    const open = async (t: Turn) => (await db.prepare("SELECT count(*) c FROM agent_reminder WHERE for_user = ? AND closed_at IS NULL").bind(t.userId).first<{ c: number }>())!.c;
+    expect([await open(alice), await open(bob)]).toEqual([1, 1]);
+    const later = fakeLlm({ content: "Hi" });
+    await greet(db, later.llm, { ...alice, message: "", greet: true }, NOW + 2 * 86_400);
+    expect(later.seen[0]![0]!.content).toContain("for you, from you: Payday, save first");
+    expect(later.seen[0]![0]!.content).not.toContain("Pay the electricity");
+  });
+});
+
+describe("the clock", () => {
+  it("tells the weekday and 24-hour time where they are", async () => {
+    const { clockIn } = await import("../src/prompt");
+    expect(clockIn("Asia/Jakarta", 1765030000)).toBe("Saturday 21:06");
+    expect(clockIn("Not/AZone", 1765030000)).toBe("Saturday 21:06");
   });
 });

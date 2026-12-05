@@ -43,7 +43,7 @@ export type Plan =
 export type Proposal = { id: string; kind: Kind; payload: object; card: Card };
 
 /** Today in the household's time zone, and the household's receipt ids that start a given way. */
-export type Context = { today: string; timezone: string; unrepeated: (type: string, date: string, amount: number, separate: unknown) => Promise<void>; receiptIds: (start: string) => Promise<string[]> };
+export type Context = { today: string; timezone: string; accounts?: Account[]; categories?: Category[]; unrepeated: (type: string, date: string, amount: number, separate: unknown) => Promise<void>; receiptIds: (start: string) => Promise<string[]> };
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const cents = (n: number) => Math.round(n * 100) / 100;
@@ -67,8 +67,9 @@ export async function nextReceiptId(vendor: string, on: string, used: Context["r
 
 /** Checks a proposal against the household's own accounts and categories. The API checks it all again on Confirm. */
 export async function propose(api: Api, kind: Kind, args: Args, ctx: Context): Promise<Proposal> {
-  const accounts = ((await api("accounts")).data as { accounts?: Account[] }).accounts ?? [];
-  const categories = ((await api("categories")).data as { categories?: Category[] }).categories ?? [];
+  // Read once at the start of the turn; read here only when they were not.
+  const accounts = ctx.accounts ?? ((await api("accounts")).data as { accounts?: Account[] }).accounts ?? [];
+  const categories = ctx.categories ?? ((await api("categories")).data as { categories?: Category[] }).categories ?? [];
   const account = (id: unknown) => accounts.find((a) => a.id === id) ?? refuse("no such account: use an id from list_accounts");
   const category = (id: unknown, type: string) =>
     categories.find((k) => k.id === id && k.type === type) ?? refuse(`no such ${type} category: use an id from CATEGORIES`);

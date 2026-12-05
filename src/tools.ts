@@ -1,20 +1,18 @@
-// What Solms can do: its own memory, reading through the API worker's agent/ routes (kept apart from the routes
+// What Solms can do while chatting: reading through the API worker's agent/ routes (kept apart from the routes
 // the app uses), and proposing money records.
 import type { Api } from "./api";
 import type { ToolCall, ToolSpec } from "./llm";
 import { pickJoke } from "./jokes";
-import { forgetFact, rememberFact, searchChat, updateFact, type Who } from "./memory";
+import { aboutMe, LORE_TOPICS } from "./lore";
+import { listMembers, searchChat, type Who } from "./memory";
+import { closeReminder, setReminder } from "./reminders";
 import { propose, Refused, type Context, type Kind, type Proposal } from "./proposal";
-
-const CATEGORIES = ["preference", "rule", "context"];
+import { clockIn, todayIn } from "./prompt";
 
 const spec = (name: string, description: string, properties: object, required: string[]): ToolSpec => ({
   type: "function",
   function: { name, description, parameters: { type: "object", properties, required } },
 });
-
-const FACT = { type: "string", maxLength: 500 };
-const ID = { type: "integer", description: "The number shown in MEMORIES" };
 
 const ID_OF = (list: string) => ({ type: "string", description: `An id from ${list}` });
 const ENTRY = {
@@ -24,14 +22,19 @@ const ENTRY = {
   description: { type: "string", maxLength: 500 },
 };
 
-/** What Solms says the moment Confirm is pressed: written now, so it is in their language and costs no extra call. */
+/** His words shown with the card, written in the same call so no second call is needed for them. */
+const SAY = {
+  type: "string",
+  maxLength: 300,
+  description: "Your message shown with the card, in the way you two talk: ask them to check it and press Confirm, without repeating the card's details, plus a question if you have one (who, which occasion, when).",
+};
+
+/** His own words once Confirm is pressed. The app itself says which account and what is left. */
 const DONE = {
   type: "string",
-  maxLength: 200,
+  maxLength: 100,
   description:
-    "One or two short sentences in King Sol's voice, in the conversation's language (Indonesian by default), shown after they press Confirm. Say it is recorded and make them mind what is left. " +
-    "It must contain {balance} exactly once: the app puts there the money then left in the account paid from (for income, the new balance of the account it went into; for a credit card, the limit left). " +
-    "Word the sentence to fit that, and never write a balance figure yourself. Vary the wording. Example: Titah dicatat! Harta di kas tinggal {balance}, dijaga baik-baik ya.",
+    "Shown after they press Confirm: a tiny thank you of a word or two, said in the words you two use (your own way of saying it, from YOUR HABITS WITH THIS FAMILY). When what is being recorded points to an occasion (a birthday cake, medicine, an anniversary dinner, a trip, a salary), a short wish instead, for example Selamat ulang tahun! or Semoga cepat sembuh! Never mention saving, amounts or balances: the app says those.",
 };
 
 const SEPARATE = { type: "boolean", description: "Only after you told them of a matching saved record and they said this is a different payment" };
@@ -43,6 +46,10 @@ const PROPOSALS: Record<string, Kind> = {
 };
 /** The tool for when they drop what is waiting. */
 export const CANCEL = "cancel_proposal";
+/** Calls whose success tells the model nothing new: with words already written beside them, the turn can end there. */
+export const SETTLES = new Set([...Object.keys(PROPOSALS), CANCEL, "set_reminder", "close_reminder"]);
+/** Calls that only read, so several in one message can run at the same time. */
+export const onlyReads = (name: string) => Object.hasOwn(READS, name) || ["list_transactions", "list_accounts", "list_categories", "search_chat", "summarize_spending"].includes(name);
 /** Optional on a payment: only what they said. */
 const PAYMENT = {
   amount: { type: "number", description: "Only when they said an amount; leave out otherwise" },
@@ -76,9 +83,9 @@ export const TOOLS: ToolSpec[] = [
       category_id: ID_OF("list_categories, of the same type"),
       account_id: ID_OF("list_accounts"),
       installment_term: { type: "integer", description: "Months, only for a credit card installment expense" },
-      separate: SEPARATE, done_message: DONE,
+      separate: SEPARATE, done_message: DONE, say: SAY,
     },
-    ["type", "date", "amount", "name", "category_id", "account_id", "done_message"],
+    ["type", "date", "amount", "name", "category_id", "account_id", "done_message", "say"],
   ),
   spec(
     "propose_receipt",
@@ -96,33 +103,33 @@ export const TOOLS: ToolSpec[] = [
           required: ["name", "amount", "category_id"],
         },
       },
-      separate: SEPARATE, done_message: DONE,
+      separate: SEPARATE, done_message: DONE, say: SAY,
     },
-    ["account_id", "date", "items", "done_message"],
+    ["account_id", "date", "items", "done_message", "say"],
   ),
   spec(
     "propose_transfer",
     "Show a move of money between two of the household's accounts as a card the person can Confirm.",
-    { ...ENTRY, from_account_id: ID_OF("list_accounts"), to_account_id: ID_OF("list_accounts"), separate: SEPARATE, done_message: DONE },
-    ["date", "amount", "name", "from_account_id", "to_account_id", "done_message"],
+    { ...ENTRY, from_account_id: ID_OF("list_accounts"), to_account_id: ID_OF("list_accounts"), separate: SEPARATE, done_message: DONE, say: SAY },
+    ["date", "amount", "name", "from_account_id", "to_account_id", "done_message", "say"],
   ),
   spec(
     "propose_recurring_payment",
     "Show paying (or receiving) a recurring item as a card the person can Confirm.",
-    { recurring_id: ID_OF("list_recurring"), ...PAYMENT, account_id: ID_OF("list_accounts, only if they named one"), done_message: DONE },
-    ["recurring_id", "done_message"],
+    { recurring_id: ID_OF("list_recurring"), ...PAYMENT, account_id: ID_OF("list_accounts, only if they named one"), done_message: DONE, say: SAY },
+    ["recurring_id", "done_message", "say"],
   ),
   spec(
     "propose_loan_payment",
     "Show paying the next term of a loan as a card the person can Confirm.",
-    { loan_id: ID_OF("list_loans"), ...PAYMENT, account_id: ID_OF("list_accounts, only if they named one"), done_message: DONE },
-    ["loan_id", "done_message"],
+    { loan_id: ID_OF("list_loans"), ...PAYMENT, account_id: ID_OF("list_accounts, only if they named one"), done_message: DONE, say: SAY },
+    ["loan_id", "done_message", "say"],
   ),
   spec(
     "propose_card_bill_payment",
     "Show paying a credit card bill from an account as a card the person can Confirm. Without an amount, all that is left.",
-    { bill_id: ID_OF("list_credit_card_bills"), from_account_id: ID_OF("list_accounts"), ...PAYMENT, done_message: DONE },
-    ["bill_id", "from_account_id", "done_message"],
+    { bill_id: ID_OF("list_credit_card_bills"), from_account_id: ID_OF("list_accounts"), ...PAYMENT, done_message: DONE, say: SAY },
+    ["bill_id", "from_account_id", "done_message", "say"],
   ),
   spec(
     "list_transactions",
@@ -161,24 +168,38 @@ export const TOOLS: ToolSpec[] = [
           required: ["action"],
         },
       },
-      done_message: DONE,
+      done_message: DONE, say: SAY,
     },
-    ["id", "done_message"],
+    ["id", "say"],
   ),
   spec("search_chat", "Look up earlier chat between you and this person. Newest first.", { words: { type: "string", maxLength: 100, description: "Words to look for; leave out for the latest messages" }, before: { ...DAY, description: "Only messages before this day, YYYY-MM-DD" } }, []),
   spec("get_joke", "A good joke or riddle to tell. Call it every time they ask for a joke, a riddle or a tebak-tebakan.", { language: { type: "string", enum: ["id", "en"], description: "The conversation's language" } }, ["language"]),
+  spec("about_me", "Your own story, one topic at a time. Call it before you tell them anything about yourself beyond what YOUR STORY says; other for anything not listed.", { topic: { type: "string", enum: [...LORE_TOPICS, "other"] } }, ["topic"]),
   spec(CANCEL, "Close the cards still waiting, when they say they do not want them saved.", {}, []),
-  spec("remember_fact", "Save a lasting fact, preference or rule about this household.", { fact: FACT, category: { type: "string", enum: CATEGORIES } }, ["fact"]),
-  spec("update_fact", "Correct a saved fact.", { id: ID, fact: FACT }, ["id", "fact"]),
-  spec("forget_fact", "Forget a saved fact.", { id: ID }, ["id"]),
+  spec(
+    "set_reminder",
+    "Remind someone of something from a day on: you bring it up when they open the chat. With id, moves or changes that open reminder.",
+    {
+      on: { ...DAY, description: "The day, YYYY-MM-DD" },
+      note: { type: "string", maxLength: 300, description: "What to remind of, short" },
+      for: { type: "string", description: "me (the default), everyone, or a member's first name" },
+      id: { type: "integer", description: "Only to move or change an open reminder from REMINDERS" },
+    },
+    ["on", "note"],
+  ),
+  spec("close_reminder", "Close a reminder once it is dealt with: done, recorded, or no longer needed.", { id: { type: "integer", description: "From REMINDERS" } }, ["id"]),
+  spec(
+    "summarize_spending",
+    "Income and expense totals between two days, by category or by month. For questions like how much they spent on food this month.",
+    { from: DAY, to: DAY, by: { type: "string", enum: ["category", "month"] } },
+    ["from", "to"],
+  ),
 ];
 
 /** Always answers with text for the model, also when the call is wrong. */
 export async function executeTool(db: D1Database, api: Api, who: Who, call: ToolCall, proposals: Proposal[], ctx: Context, heard = ""): Promise<string> {
   try {
     const args = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
-    const fact = typeof args.fact === "string" ? args.fact.trim().slice(0, 500) : "";
-    const id = Number(args.id);
     const kind = Object.hasOwn(PROPOSALS, call.function.name) ? PROPOSALS[call.function.name] : undefined;
     if (kind) {
       proposals.push(await propose(api, kind, args, ctx));
@@ -195,10 +216,17 @@ export async function executeTool(db: D1Database, api: Api, who: Who, call: Tool
     switch (call.function.name) {
       case "get_joke":
         return pickJoke(args.language, heard);
+      case "about_me":
+        return aboutMe(db, who, args.topic, heard);
       case "list_transactions": {
         const { search, from, to, account_id, category_id, receipt_id } = args;
         const { ok, data } = await api("transactions", { search, from, to, account_id, category_id, receipt_id, limit: args.limit ?? 20 });
-        return ok ? forModel(data) : `Error: ${JSON.stringify(data)}`;
+        if (!ok) return `Error: ${JSON.stringify(data)}`;
+        // When it was written down, in their own time zone, so the hour can be read without sums.
+        const rows = ((data as { transactions?: Record<string, unknown>[] }).transactions ?? []).map(({ created_at, ...t }) =>
+          typeof created_at === "number" ? { ...t, recorded_at: `${todayIn(ctx.timezone, created_at)} ${clockIn(ctx.timezone, created_at).split(" ")[1]}` } : t,
+        );
+        return forModel({ ...(data as object), transactions: rows });
       }
       case "search_chat":
         return searchChat(db, who, args.words, args.before, ctx.timezone);
@@ -208,14 +236,14 @@ export async function executeTool(db: D1Database, api: Api, who: Who, call: Tool
         return forModel((await api("accounts")).data);
       case "list_categories":
         return forModel((await api("categories")).data);
-      case "remember_fact":
-        if (!fact) return "Error: fact is empty";
-        return `Saved as #${await rememberFact(db, who, fact, CATEGORIES.includes(args.category as string) ? (args.category as string) : "context")}`;
-      case "update_fact":
-        if (!fact || !Number.isInteger(id)) return "Error: id and fact are needed";
-        return (await updateFact(db, who, id, fact)) ? "Updated" : "Error: no such fact";
-      case "forget_fact":
-        return Number.isInteger(id) && (await forgetFact(db, who, id)) ? "Forgotten" : "Error: no such fact";
+      case "set_reminder":
+        return setReminder(db, who, await listMembers(db, who), args, ctx.today);
+      case "close_reminder":
+        return closeReminder(db, who, args.id);
+      case "summarize_spending": {
+        const { ok, data } = await api("spending", { from: args.from, to: args.to, by: args.by });
+        return ok ? forModel(data) : `Error: ${JSON.stringify(data)}`;
+      }
       default:
         return "Error: unknown tool";
     }

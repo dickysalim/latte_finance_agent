@@ -7,7 +7,7 @@ const isTurn = (v: any): v is Turn =>
   ["householdId", "userId", "userName", "timezone"].every((k) => typeof v?.[k] === "string" && v[k] !== "") &&
   typeof v.message === "string" &&
   (v.imageId === undefined || typeof v.imageId === "string") &&
-  (v.message !== "" || !!v.imageId);
+  (v.greet === true || v.message !== "" || !!v.imageId);
 
 export default {
   async fetch(request: Request, env: Cloudflare.Env): Promise<Response> {
