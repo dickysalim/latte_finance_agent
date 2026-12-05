@@ -1,6 +1,7 @@
 // Tables agent_short_term_memory and agent_long_term_memory in latte-finance-db.
 // Every query is limited to the household of the person talking.
 import type { Llm, Message, ToolCall } from "./llm";
+import { todayIn } from "./prompt";
 
 /** A quiet spell this long starts a new session. */
 export const SESSION_TIMEOUT_SECONDS = 15 * 60;
@@ -61,6 +62,30 @@ export async function openPart(db: D1Database, llm: Llm, who: Who, now: number):
   const next = { sessionId: part.sessionId, partId: crypto.randomUUID() };
   await insert(db, who, next, now, "summary", summary.content, null, null).run();
   return next;
+}
+
+const FOUND = 30;
+const FOUND_CHARS = 300;
+
+/** What this person and Solms said before, newest first, as lines with their day. Never another person's chat. */
+export async function searchChat(db: D1Database, who: Who, words: unknown, before: unknown, timezone: string): Promise<string> {
+  // Any of the words will do.
+  const wanted = typeof words === "string" ? words.slice(0, 100).split(/\s+/).filter(Boolean).slice(0, 6) : [];
+  const until = typeof before === "string" && /^\d{4}-\d{2}-\d{2}$/.test(before) ? before : null;
+  const { results } = await db
+    .prepare(
+      `SELECT created_at, role, content FROM agent_short_term_memory
+        WHERE household_id = ? AND user_id = ? AND (role = 'user' OR (role = 'assistant' AND tool_calls IS NULL)) AND content <> ''
+          ${wanted.length > 0 ? `AND (${wanted.map(() => "instr(lower(content), lower(?)) > 0").join(" OR ")})` : ""}
+        ORDER BY id DESC LIMIT 500`,
+    )
+    .bind(who.householdId, who.userId, ...wanted)
+    .all<{ created_at: number; role: string; content: string }>();
+  const lines = results
+    .map((m) => ({ day: todayIn(timezone, m.created_at), who: m.role === "user" ? "them" : "you", said: m.content.slice(0, FOUND_CHARS) }))
+    .filter((m) => !until || m.day < until)
+    .slice(0, FOUND);
+  return lines.length > 0 ? lines.map((m) => `${m.day} ${m.who}: ${m.said}`).join("\n") : "Nothing found.";
 }
 
 export type Member = { id: string; name: string; username: string | null };

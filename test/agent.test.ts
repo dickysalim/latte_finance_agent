@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { runTurn, type Turn } from "../src/agent";
 import type { Api } from "../src/api";
 import worker from "../src/index";
+import { JOKES, pickJoke } from "../src/jokes";
 import type { Llm, Message, Reply } from "../src/llm";
 import { COMPACTION_THRESHOLD, listFacts, SESSION_TIMEOUT_SECONDS } from "../src/memory";
 
@@ -46,13 +47,99 @@ const call = (name: string, args: object) => ({ id: "c1", type: "function" as co
 const count = async (t: Turn) =>
   (await db.prepare("SELECT count(*) c FROM agent_short_term_memory WHERE user_id = ?").bind(t.userId).first<{ c: number }>())!.c;
 
+describe("past records", () => {
+  const record = { id: "t1", date: "2026-01-05", name: "Coffee", description: "", amount: 25000, type: "expense", installment_term: 0, receipt_id: "-", vendor_name: "", ref_type: "no_ref", category_id: "k1", category_name: "Food", account_id: "a1", account_name: "Bank", other_account_id: null, other_account_name: null };
+  const data = (rows: object[]) => async (path: string) => ({
+    ok: true,
+    data: path === "accounts" ? { accounts: [{ id: "a1", name: "Bank", type: "bank_account" }, { id: "a2", name: "Cash", type: "bank_account" }] } : path === "categories" ? { categories: [{ id: "k1", name: "Food", group: "Daily", type: "expense" }] } : { transactions: rows },
+  });
+
+  it("proposes a change as before and after, from its own record", async () => {
+    const t = await turnFor("make the coffee 30k from cash");
+    const model = fakeLlm({ content: "", toolCalls: [call("propose_edit", { id: "t1", amount: 30000, account_id: "a2", done_message: "{balance}" })] }, { content: "Check it" });
+    const answer = await runTurn(db, model.llm, data([record]), t, NOW);
+    expect(answer.proposals[0]).toMatchObject({ kind: "edit", amount: 30000, edit: { was: { amount: 25000, account: "Bank" }, now: { amount: 30000, account: "Cash" }, changed: ["amount", "account"] } });
+    const saved = await db.prepare("SELECT payload FROM agent_proposal WHERE user_id = ?").bind(t.userId).first<{ payload: string }>();
+    expect(JSON.parse(saved!.payload)).toMatchObject({ account_id: "a2", updates: [{ id: "t1", amount: 30000, account_id: "a2" }] });
+  });
+
+  it("changes, adds and removes receipt items", async () => {
+    const t = await turnFor("fix the receipt");
+    const item = (id: string, name: string, amount: number) => ({ ...record, id, name, amount, receipt_id: "mart_050126_1", vendor_name: "Mart" });
+    const items = [{ action: "change", id: "t1", amount: 1500 }, { action: "remove", id: "t2" }, { action: "add", name: "Rice", amount: 3000, category_id: "k1" }];
+    const model = fakeLlm({ content: "", toolCalls: [call("propose_edit", { id: "t1", items, done_message: "{balance}" })] }, { content: "Check it" });
+    const answer = await runTurn(db, model.llm, data([item("t1", "Milk", 1000), item("t2", "Eggs", 2000)]), t, NOW);
+    expect(answer.proposals[0]).toMatchObject({ amount: 4500, edit: { was: { amount: 3000, item_count: 2 }, now: { item_count: 2 } } });
+  });
+
+  it("shows no card when nothing would differ", async () => {
+    const t = await turnFor("keep it");
+    const model = fakeLlm({ content: "", toolCalls: [call("propose_edit", { id: "t1", amount: 25000, done_message: "{balance}" })] }, { content: "Same already" });
+    expect((await runTurn(db, model.llm, data([record]), t, NOW)).proposals).toEqual([]);
+  });
+
+  it("finds their own earlier chat only", async () => {
+    const a = await turnFor("my cat is called Mochi");
+    await runTurn(db, fakeLlm().llm, noApi, a, NOW);
+    const b = await turnFor("what cat?");
+    const look = (t: Turn) => {
+      const model = fakeLlm({ content: "", toolCalls: [call("search_chat", { words: "mochi" })] }, {});
+      return runTurn(db, model.llm, noApi, t, NOW + 60).then(() => model.seen[1]!.at(-1)!.content as string);
+    };
+    expect(await look(a)).toContain("them: my cat is called Mochi");
+    expect(await look(b)).toBe("Nothing found.");
+  });
+});
+
+describe("the same payment twice", () => {
+  it("asks first, and only then proposes it when they insist", async () => {
+    const t = await turnFor("moved 50k to cash");
+    const bank = crypto.randomUUID();
+    const cash = crypto.randomUUID();
+    const account = (id: string, name: string) =>
+      db.prepare("INSERT INTO app_financial_account (id, household_id, created_by, updated_by, name, type) VALUES (?, ?, ?, ?, ?, 'bank_account')").bind(id, t.householdId, t.userId, t.userId, name).run();
+    await account(bank, "Bank");
+    await account(cash, "Cash");
+    await db
+      .prepare(`INSERT INTO app_transaction (household_id, created_by, updated_by, "date", name, amount, account_id, transaction_type, transfer_id) VALUES (?, ?, ?, '2027-01-15', 'Top up', 50000, ?, 'transfer_out', 'x')`)
+      .bind(t.householdId, t.userId, t.userId, bank)
+      .run();
+    const api: Api = async (path) => ({ ok: true, data: path === "accounts" ? { accounts: [{ id: bank, name: "Bank", type: "bank_account" }, { id: cash, name: "Cash", type: "bank_account" }] } : {} });
+    const move = call("propose_transfer", { date: "2027-01-15", name: "Cash", amount: 50000, from_account_id: bank, to_account_id: cash, separate: true, done_message: "{balance}" });
+    // Claiming it is another one does not skip the question.
+    const first = fakeLlm({ content: "", toolCalls: [move] }, { content: "Already there?" });
+    expect((await runTurn(db, first.llm, api, t, NOW)).proposals).toEqual([]);
+    expect(first.seen[1]!.at(-1)!.content).toContain("possibly already recorded");
+    const insisted = fakeLlm({ content: "", toolCalls: [move] }, { content: "Check it" });
+    expect((await runTurn(db, insisted.llm, api, { ...t, message: "no, a second one" }, NOW + 60)).proposals).toHaveLength(1);
+  });
+});
+
+describe("jokes", () => {
+  it("does not repeat one this chat already holds", () => {
+    const last = JOKES.id.at(-1)!;
+    expect(pickJoke("id", JOKES.id.slice(0, -1).join("\n"))).toBe(last);
+    expect(JOKES.en).toContain(pickJoke("en", JOKES.en.join("\n")));
+  });
+
+  it("hands the model a joke from the list", async () => {
+    const t = await turnFor("a joke please");
+    const model = fakeLlm({ content: "", toolCalls: [call("get_joke", { language: "en" })] }, { content: "[ happy ] Here" });
+    expect(await runTurn(db, model.llm, noApi, t, NOW)).toMatchObject({ reply: "Here", mood: "happy" });
+    expect(JOKES.en).toContain(model.seen[1]!.at(-1)!.content);
+  });
+});
+
 describe("runTurn", () => {
   it("replies and keeps the conversation for the next turn", async () => {
     const t = await turnFor("hello");
-    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, noApi, t, NOW)).toEqual({ reply: "Hi", proposals: [] });
+    expect(await runTurn(db, fakeLlm({ content: "Hi" }).llm, noApi, t, NOW)).toEqual({ reply: "Hi", mood: "idle", proposals: [] });
     const second = fakeLlm();
     await runTurn(db, second.llm, noApi, { ...t, message: "again" }, NOW + 60);
     expect(second.seen[0]!.slice(1).map((m) => m.content)).toEqual(["hello", "Hi", "again"]);
+    // The mood tag is taken off what is said and kept.
+    expect(await runTurn(db, fakeLlm({ content: "[Happy] Good news!" }).llm, noApi, t, NOW + 120)).toMatchObject({ reply: "Good news!", mood: "happy" });
+    expect(await runTurn(db, fakeLlm({ content: "[pander] So" }).llm, noApi, t, NOW + 180)).toMatchObject({ reply: "So", mood: "idle" });
   });
 
   it("starts fresh after a quiet spell", async () => {
@@ -174,14 +261,37 @@ describe("runTurn", () => {
     expect(JSON.parse(kept!.payload).done_message).toBe("Saved!");
   });
 
-  it("closes a card the person replied to: revised when there is a new one, else cancelled", async () => {
+  it("keeps a card waiting through a question, replaces it with a new one and drops it when asked", async () => {
     const t = await turnFor("latte 25k");
     await runTurn(db, proposing(expense), household, t, NOW);
-    await runTurn(db, proposing({ ...expense, amount: 30000 }), household, { ...t, message: "30k" }, NOW + 10);
-    const model = fakeLlm();
-    await runTurn(db, model.llm, household, { ...t, message: "never mind" }, NOW + 20);
+    expect((await runTurn(db, fakeLlm().llm, household, { ...t, message: "which account?" }, NOW + 5)).closed).toBeUndefined();
+    expect(await statuses(t)).toEqual(["pending"]);
+    expect((await runTurn(db, proposing({ ...expense, amount: 30000 }), household, { ...t, message: "30k" }, NOW + 10)).closed).toBe("revised");
+    const model = fakeLlm({ content: "", toolCalls: [call("cancel_proposal", {})] }, { content: "Gone" });
+    expect((await runTurn(db, model.llm, household, { ...t, message: "never mind" }, NOW + 20)).closed).toBe("cancelled");
     expect(await statuses(t)).toEqual(["revised", "cancelled"]);
-    expect(model.seen[0]![0]!.content).toContain("- Latte, 30000, 2027-01-15: not saved");
+    expect(model.seen[0]![0]!.content).toContain("- Latte, 30000, 2027-01-15: waiting for Confirm, not saved");
+  });
+
+  it("proposes payments from what is owed, and describes a receipt", async () => {
+    const t = await turnFor("pay");
+    const owed: Api = async (path) => ({
+      ok: true,
+      data:
+        path === "accounts" ? { accounts: [{ id: "a", name: "Bank", type: "bank_account" }, { id: "v", name: "Visa", type: "credit_card" }] }
+        : path === "categories" ? { categories: [{ id: "k", name: "Bills", group: "Home", type: "expense" }] }
+        : path === "recurring" ? { recurring: [{ id: "r", name: "Water", description: "", amount: 0, average_amount: 90, account_id: "a", category_id: "k", kind: "expense", due_date: "2027-01-31", recurring_day: 31, paid: false, state: "active" }] }
+        : path === "loans" ? { loans: [{ id: "l", name: "Car", account_id: "a", category_id: "k", monthly_payment_amount: 500, total_terms: 12, terms_paid: 3, terms_missed: 1, due_date: "2026-12-07" }] }
+        : { bills: [{ id: "b", account_id: "v", account_name: "Visa", date: "2027-01-02", amount: 1000, minimum_payment: 100, paid: 400, remaining: 600 }] },
+    });
+    const ask = (name: string, args: object) => runTurn(db, fakeLlm({ content: "", toolCalls: [call(name, args)] }, { content: "Check it" }).llm, owed, t, NOW);
+    expect((await ask("propose_recurring_payment", { recurring_id: "r" })).proposals).toEqual([]);
+    expect((await ask("propose_recurring_payment", { recurring_id: "r", amount: 95 })).proposals[0]).toMatchObject({ kind: "recurring", amount: 95, group: "Home", plan: { month: "January", usual: 90, varies: true, next: "2027-02-28" } });
+    expect((await ask("propose_loan_payment", { loan_id: "l" })).proposals[0]).toMatchObject({ kind: "loan", amount: 500, plan: { term: 4, terms: 12, missed: 1 } });
+    expect((await ask("propose_card_bill_payment", { bill_id: "b", from_account_id: "a" })).proposals[0]).toMatchObject({ kind: "cc_bill", amount: 600, to_account: "Visa", plan: { due: "2027-01-16", paid: 400 } });
+    expect((await ask("propose_card_bill_payment", { bill_id: "b", from_account_id: "a", amount: 700 })).proposals).toEqual([]);
+    const receipt = { account_id: "a", date: "2027-01-15", vendor_name: "Fresh Mart", items: [{ name: "Rice", amount: 10, category_id: "k", description: "5 kg" }] };
+    expect((await ask("propose_receipt", receipt)).proposals[0]).toMatchObject({ receipt_id: "fresh_mart_150127_1", items: [{ group: "Home", description: "5 kg" }] });
   });
 
   it("refuses a proposal with an unknown account, category or date", async () => {
@@ -197,7 +307,7 @@ describe("runTurn", () => {
   it("stops a model that only calls tools", async () => {
     const t = await turnFor("loop");
     const looping: Llm = async () => ({ content: "", toolCalls: [call("nope", {})] });
-    expect((await runTurn(db, looping, noApi, t, NOW)).reply).toContain("could not finish");
+    expect((await runTurn(db, looping, noApi, t, NOW)).reply).toContain("belum selesai");
   });
 });
 
